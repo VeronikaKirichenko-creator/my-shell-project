@@ -1,14 +1,9 @@
-// jobs.c - таблица заданий и управление заданиями (jobs, fg, bg, wait, kill).
-//
-// Как узнаём о смене состояния процессов: обработчик SIGCHLD сам waitpid
-// не вызывает (иначе он «украл» бы статус у waitpid в exec.c). Статусы
-// фоновых процессов собирает jobs_update() - опрос waitpid(pid, WNOHANG).
-// Она вызывается перед каждым приглашением и всякий раз, когда при
-// ожидании ввода приходит SIGCHLD (см. input.c), поэтому зомби не копятся.
+//таблица заданий и управление заданиями.
 #include "common.h"
 #include "jobs.h"
 #include "memory.h"
 #include "signals.h"
+#include "state.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -17,62 +12,41 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define JOBS_START_SIZE   8           // начальный размер таблицы заданий
-#define STATE_WIDTH       24          // ширина колонки состояния в jobs (как в bash)
-#define MS_PER_SEC        1000L
-#define NS_PER_MS         1000000L
-#define NS_PER_SEC        1000000000L
+#define JOBS_START_SIZE 8          
+#define STATE_WIDTH     24         
+#define MS_PER_SEC      1000L
+#define NS_PER_MS       1000000L
+#define NS_PER_SEC      1000000000L
 
-JobTable jobs = { NULL, 0, 0 };
-pid_t shell_pid = 0;
-pid_t shell_pgid = 0;
-bool shell_interactive = false;
-struct termios shell_settings;
-struct timespec bg_until = { 0, 0 };
-int last_status = 0;
-bool exit_warned = false;
-bool exit_warned_now = false;
-
-static bool job_control = false;     // удалось ли включить управление заданиями
-static pid_t original_pgrp = 0;      // чья группа владела терминалом до запуска шелла
-static long order_counter = 0;       // счётчик для поля order (кто текущее задание)
-
-// ---------- время ----------
-
-void add_ms(struct timespec base, long ms, struct timespec* out){
+void add_ms(struct timespec base, long ms, struct timespec* out) {
     out->tv_sec = base.tv_sec + ms / MS_PER_SEC;
     out->tv_nsec = base.tv_nsec + (ms % MS_PER_SEC) * NS_PER_MS;
-    if(out->tv_nsec >= NS_PER_SEC){ // перенос из наносекунд в секунды
+    if(out->tv_nsec >= NS_PER_SEC) {
         out->tv_sec++;
         out->tv_nsec -= NS_PER_SEC;
     }
 }
 
-void jobs_wait_bg_block(void){
-    if(bg_until.tv_sec == 0 && bg_until.tv_nsec == 0) return; // фоновых запусков не было
-    // спим до момента bg_until; сон, прерванный сигналом, продолжаем
-    while(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &bg_until, NULL) == EINTR){
+void jobs_wait_bg_block(void) {
+    if(bg_until.tv_sec == 0 && bg_until.tv_nsec == 0) return;
+    while(clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &bg_until, NULL) == EINTR) {
     }
     bg_until.tv_sec = 0;
     bg_until.tv_nsec = 0;
 }
 
-// ---------- запуск и завершение шелла ----------
-
-void jobs_init_shell(bool interactive){
+void jobs_init_shell(bool interactive) {
     shell_pid = getpid();
     shell_pgid = getpgrp();
     shell_interactive = interactive;
-    if(!interactive){
+    if(!interactive) {
         signals_init_shell(false);
-        return; // без терминала управление заданиями не нужно
+        return;
     }
 
-    // если нас запустили в фоне, ждём, пока не выведут на передний план:
-    // SIGTTIN ещё не игнорируется, поэтому он нас остановит
-    for(;;){
+    for(;;) {
         pid_t fg = tcgetpgrp(STDIN_FILENO);
-        if(fg < 0){
+        if(fg < 0) {
             sh_perror("tcgetpgrp");
             signals_init_shell(true);
             sh_error(NULL, "no job control in this shell");
@@ -83,57 +57,51 @@ void jobs_init_shell(bool interactive){
     }
     original_pgrp = getpgrp();
 
-    // теперь можно игнорировать SIGINT, SIGTSTP, SIGTTOU и остальные
     signals_init_shell(true);
 
-    // своя группа процессов (лидер сеанса уже лидер своей группы)
-    if(getpgrp() != shell_pid && setpgid(0, shell_pid) < 0){
+    if(getpgrp() != shell_pid && setpgid(0, shell_pid) < 0) {
         sh_perror("setpgid");
         sh_error(NULL, "no job control in this shell");
         return;
     }
     shell_pgid = shell_pid;
 
-    // наша группа - группа переднего плана терминала
-    if(tcsetpgrp(STDIN_FILENO, shell_pgid) < 0){
+    if(tcsetpgrp(STDIN_FILENO, shell_pgid) < 0) {
         sh_perror("tcsetpgrp");
         return;
     }
-    // запоминаем режимы терминала: их возвращаем после каждой команды
-    if(tcgetattr(STDIN_FILENO, &shell_settings) < 0){
+    if(tcgetattr(STDIN_FILENO, &shell_settings) < 0) {
         sh_perror("tcgetattr");
         return;
     }
     job_control = true;
 }
 
-bool job_control_active(void){
-    // в потомке (подоболочка, этап конвейера) getpid() не равен shell_pid
+bool job_control_active(void) {
     return job_control && getpid() == shell_pid;
 }
 
-void jobs_shutdown(void){
-    if(job_control_active()){
-        // остановленные задания иначе останутся висеть навсегда
-        for(int i = 0; i < jobs.count; i++){
+void jobs_shutdown(void) {
+    if(shell_interactive && getpid() == shell_pid) {
+        jobs_update();
+        for(int i = 0; i < jobs.count; i++) {
             Job* j = &jobs.vector[i];
-            if(j->status != J_STOPPED) continue;
-            if(job_send_signal(j, SIGHUP) < 0 || job_send_signal(j, SIGCONT) < 0) sh_perror("kill");
+            if(j->status == J_DONE) continue;
+            if(job_send_signal(j, SIGHUP) < 0 && errno != ESRCH) sh_perror("kill");
+            if(j->status == J_STOPPED && job_send_signal(j, SIGCONT) < 0 && errno != ESRCH) sh_perror("kill");
         }
-        // вернуть терминал тому, кто владел им до нас
-        if(original_pgrp != shell_pgid) (void)tcsetpgrp(STDIN_FILENO, original_pgrp);
+    }
+    if(job_control_active() && original_pgrp != shell_pgid) {
+        if(tcsetpgrp(STDIN_FILENO, original_pgrp) < 0 && errno != EPERM && errno != ESRCH) sh_perror("tcsetpgrp");
     }
     jobs_free_all();
 }
 
-// ---------- таблица ----------
-
-// убрать " &" в конце имени; true, если он там был
-static bool strip_ampersand(char* name){
+static bool strip_ampersand(char* name) {
     size_t n = strlen(name);
     while(n > 0 && (name[n - 1] == ' ' || name[n - 1] == '\t')) n--;
     bool amp = n > 0 && name[n - 1] == '&';
-    if(amp){
+    if(amp) {
         n--;
         while(n > 0 && (name[n - 1] == ' ' || name[n - 1] == '\t')) n--;
     }
@@ -141,15 +109,12 @@ static bool strip_ampersand(char* name){
     return amp;
 }
 
-Job* jobs_add(pid_t pgid, const char* name){
-    // номер на 1 больше наибольшего занятого (как в bash): освободившиеся
-    // номера в конце таблицы используются повторно, и новое задание всегда
-    // оказывается последним в vector
+Job* jobs_add(pid_t pgid, const char* name) {
     int id = 1;
-    for(int i = 0; i < jobs.count; i++){
+    for(int i = 0; i < jobs.count; i++) {
         if(jobs.vector[i].id >= id) id = jobs.vector[i].id + 1;
     }
-    if(jobs.count == jobs.capacity){
+    if(jobs.count == jobs.capacity) {
         jobs.capacity = jobs.capacity ? jobs.capacity * 2 : JOBS_START_SIZE;
         jobs.vector = er_realloc(jobs.vector, (size_t)jobs.capacity * sizeof(Job));
     }
@@ -167,14 +132,14 @@ Job* jobs_add(pid_t pgid, const char* name){
     j->nprocs = 1;
     j->status = J_RUNNING;
     j->notified = false;
-    j->order = ++order_counter; // новое задание становится текущим
+    j->order = ++order_counter;
     return j;
 }
 
-void job_set_procs(Job* job, pid_t* pids, int count){
+void job_set_procs(Job* job, const pid_t* pids, int count) {
     free(job->procs);
     job->procs = er_malloc((size_t)count * sizeof(Proc));
-    for(int i = 0; i < count; i++){
+    for(int i = 0; i < count; i++) {
         job->procs[i].pid = pids[i];
         job->procs[i].state = P_RUNNING;
         job->procs[i].wstatus = 0;
@@ -182,12 +147,11 @@ void job_set_procs(Job* job, pid_t* pids, int count){
     job->nprocs = count;
 }
 
-// пересчитать общее состояние задания по его процессам
-static void refresh_status(Job* job){
+static void refresh_status(Job* job) {
     JobStatus old = job->status;
     bool all_done = true;
     bool any_running = false;
-    for(int i = 0; i < job->nprocs; i++){
+    for(int i = 0; i < job->nprocs; i++) {
         if(job->procs[i].state != P_DONE) all_done = false;
         if(job->procs[i].state == P_RUNNING) any_running = true;
     }
@@ -195,18 +159,18 @@ static void refresh_status(Job* job){
     else if(any_running) job->status = J_RUNNING;
     else job->status = J_STOPPED;
 
-    if(job->status != old){
-        job->notified = false;                                // будет что сообщить
-        if(job->status == J_STOPPED) job->order = ++order_counter; // остановленное - текущее
+    if(job->status != old) {
+        job->notified = false;
+        if(job->status == J_STOPPED) job->order = ++order_counter;
     }
 }
 
-void job_set_proc_status(Job* job, int index, int wstatus){
+void job_set_proc_status(Job* job, int index, int wstatus) {
     Proc* p = &job->procs[index];
-    if(WIFSTOPPED(wstatus)){
+    if(WIFSTOPPED(wstatus)) {
         p->state = P_STOPPED;
         p->wstatus = wstatus;
-    } else if(WIFCONTINUED(wstatus)){
+    } else if(WIFCONTINUED(wstatus)) {
         p->state = P_RUNNING;
     } else {
         p->state = P_DONE;
@@ -215,18 +179,17 @@ void job_set_proc_status(Job* job, int index, int wstatus){
     refresh_status(job);
 }
 
-void jobs_remove(Job* job){
+void jobs_remove(Job* job) {
     int index = (int)(job - jobs.vector);
     free(job->name);
     free(job->procs);
-    // сдвигаем хвост таблицы на место удалённого
     memmove(&jobs.vector[index], &jobs.vector[index + 1],
             (size_t)(jobs.count - index - 1) * sizeof(Job));
     jobs.count--;
 }
 
-void jobs_free_all(void){
-    for(int i = 0; i < jobs.count; i++){
+void jobs_free_all(void) {
+    for(int i = 0; i < jobs.count; i++) {
         free(jobs.vector[i].name);
         free(jobs.vector[i].procs);
     }
@@ -234,31 +197,55 @@ void jobs_free_all(void){
     jobs.vector = NULL;
     jobs.count = 0;
     jobs.capacity = 0;
+    free(orphans);
+    orphans = NULL;
+    orphan_count = 0;
 }
 
-int jobs_count_stopped(void){
+void jobs_disown(Job* job) {
+    for(int i = 0; i < job->nprocs; i++) {
+        if(job->procs[i].state == P_DONE) continue;
+        orphans = er_realloc(orphans, (size_t)(orphan_count + 1) * sizeof(pid_t));
+        orphans[orphan_count++] = job->procs[i].pid;
+    }
+    jobs_remove(job);
+}
+
+static void reap_orphans(void) {
+    for(int i = 0; i < orphan_count;) {
+        pid_t r;
+        do {
+            r = waitpid(orphans[i], NULL, WNOHANG);
+        } while(r < 0 && errno == EINTR);
+        if(r == 0) {
+            i++;
+            continue;
+        }
+        orphans[i] = orphans[--orphan_count];
+    }
+}
+
+int jobs_count_stopped(void) {
     int n = 0;
-    for(int i = 0; i < jobs.count; i++){
+    for(int i = 0; i < jobs.count; i++) {
         if(jobs.vector[i].status == J_STOPPED) n++;
     }
     return n;
 }
 
-// ---------- опрос состояний ----------
-
-void jobs_update(void){
-    for(int i = 0; i < jobs.count; i++){
+void jobs_update(void) {
+    reap_orphans();
+    for(int i = 0; i < jobs.count; i++) {
         Job* j = &jobs.vector[i];
-        for(int k = 0; k < j->nprocs; k++){
+        for(int k = 0; k < j->nprocs; k++) {
             if(j->procs[k].state == P_DONE) continue;
             int st = 0;
             pid_t r;
-            do{
+            do {
                 r = waitpid(j->procs[k].pid, &st, WNOHANG | WUNTRACED | WCONTINUED);
             } while(r < 0 && errno == EINTR);
-            if(r == 0) continue; // с процессом ничего не произошло
-            if(r < 0){
-                // ECHILD: процесс не наш - таблицу унаследовала подоболочка
+            if(r == 0) continue;
+            if(r < 0) {
                 j->procs[k].state = P_DONE;
                 refresh_status(j);
                 continue;
@@ -268,27 +255,22 @@ void jobs_update(void){
     }
 }
 
-// ---------- текущее задание и вывод ----------
-
-// какое задание «главнее» для маркеров + и -: остановленные важнее
-// выполняющихся (как в bash), среди равных - более позднее
-static bool ranks_higher(Job* a, Job* b){
+static bool ranks_higher(Job* a, Job* b) {
     bool sa = a->status == J_STOPPED;
     bool sb = b->status == J_STOPPED;
     if(sa != sb) return sa;
     return a->order > b->order;
 }
 
-// найти номера текущего (+) и предыдущего (-) заданий; 0 - нет такого
-static void find_current(int* cur_id, int* prev_id){
+static void find_current(int* cur_id, int* prev_id) {
     Job* cur = NULL;
     Job* prev = NULL;
-    for(int i = 0; i < jobs.count; i++){
+    for(int i = 0; i < jobs.count; i++) {
         Job* j = &jobs.vector[i];
-        if(cur == NULL || ranks_higher(j, cur)){
+        if(cur == NULL || ranks_higher(j, cur)) {
             prev = cur;
             cur = j;
-        } else if(prev == NULL || ranks_higher(j, prev)){
+        } else if(prev == NULL || ranks_higher(j, prev)) {
             prev = j;
         }
     }
@@ -296,34 +278,33 @@ static void find_current(int* cur_id, int* prev_id){
     *prev_id = prev ? prev->id : 0;
 }
 
-char job_marker(Job* job){
-    int cur, prev;
+char job_marker(Job* job) {
+    int cur = 0;
+    int prev = 0;
     find_current(&cur, &prev);
     if(job->id == cur) return '+';
     if(job->id == prev) return '-';
     return ' ';
 }
 
-// сигнал, которым остановлено задание (по последнему остановленному процессу)
-static int stop_signal(Job* job){
-    for(int i = job->nprocs - 1; i >= 0; i--){
-        if(job->procs[i].state == P_STOPPED && WIFSTOPPED(job->procs[i].wstatus)){
+static int stop_signal(Job* job) {
+    for(int i = job->nprocs - 1; i >= 0; i--) {
+        if(job->procs[i].state == P_STOPPED && WIFSTOPPED(job->procs[i].wstatus)) {
             return WSTOPSIG(job->procs[i].wstatus);
         }
     }
-    return SIGTSTP; // статус не записан - значит, остановлено по Ctrl+Z
+    return SIGTSTP;
 }
 
-// текст состояния: Running, Stopped, Done, Exit 3, Terminated ...
-static void state_text(Job* job, Buf* out){
-    if(job->status == J_RUNNING){
+static void state_text(Job* job, Buf* out) {
+    if(job->status == J_RUNNING) {
         buf_add_str(out, "Running");
-    } else if(job->status == J_STOPPED){
-        switch(stop_signal(job)){
+    } else if(job->status == J_STOPPED) {
+        switch(stop_signal(job)) {
             case SIGSTOP: buf_add_str(out, "Stopped (signal)"); break;
             case SIGTTIN: buf_add_str(out, "Stopped (tty input)"); break;
             case SIGTTOU: buf_add_str(out, "Stopped (tty output)"); break;
-            default:      buf_add_str(out, "Stopped"); break;
+            default: buf_add_str(out, "Stopped"); break;
         }
     } else {
         int st = job->procs[job->nprocs - 1].wstatus;
@@ -333,9 +314,10 @@ static void state_text(Job* job, Buf* out){
     }
 }
 
-// строка задания с заранее известными маркерами
-static char* format_line(Job* job, int cur, int prev){
-    char mark = job->id == cur ? '+' : job->id == prev ? '-' : ' ';
+static char* format_line(Job* job, int cur, int prev) {
+    char mark = ' ';
+    if(job->id == cur) mark = '+';
+    else if(job->id == prev) mark = '-';
     Buf state;
     buf_init(&state);
     state_text(job, &state);
@@ -343,7 +325,7 @@ static char* format_line(Job* job, int cur, int prev){
     Buf line;
     buf_init(&line);
     buf_printf(&line, "[%d]%c  %-*s", job->id, mark, STATE_WIDTH, state.data);
-    if(state.len >= STATE_WIDTH) buf_add_char(&line, ' '); // длинное состояние - хоть один пробел
+    if(state.len >= STATE_WIDTH) buf_add_char(&line, ' ');
     buf_add_str(&line, job->name);
     if(job->background && job->status != J_DONE) buf_add_str(&line, " &");
     buf_add_char(&line, '\n');
@@ -351,31 +333,32 @@ static char* format_line(Job* job, int cur, int prev){
     return buf_take(&line);
 }
 
-char* job_line(Job* job){
-    int cur, prev;
+char* job_line(Job* job) {
+    int cur = 0;
+    int prev = 0;
     find_current(&cur, &prev);
     return format_line(job, cur, prev);
 }
 
-void jobs_notify(void){
-    int cur, prev;
-    find_current(&cur, &prev); // маркеры считаем до удаления завершённых
-    for(int i = 0; i < jobs.count; ){
+void jobs_notify(void) {
+    int cur = 0;
+    int prev = 0;
+    find_current(&cur, &prev);
+    for(int i = 0; i < jobs.count;) {
         Job* j = &jobs.vector[i];
-        if(j->status == J_DONE){
-            if(!j->notified){
+        if(j->status == J_DONE) {
+            if(!j->notified) {
                 char* line = format_line(j, cur, prev);
-                fputs(line, stderr);
+                put_stderr(line);
                 free(line);
             }
-            jobs_remove(j); // i не увеличиваем: на это место сдвинулось следующее
+            jobs_remove(j);
             continue;
         }
-        if(j->status == J_STOPPED && !j->notified){
-            // после ^Z курсор стоит в той же строке - начинаем с новой
-            if(stop_signal(j) == SIGTSTP) fputc('\n', stderr);
+        if(j->status == J_STOPPED && !j->notified) {
+            if(stop_signal(j) == SIGTSTP) put_stderr("\n");
             char* line = format_line(j, cur, prev);
-            fputs(line, stderr);
+            put_stderr(line);
             free(line);
             j->notified = true;
         }
@@ -383,115 +366,114 @@ void jobs_notify(void){
     }
 }
 
-void jobs_forget_done(void){
-    for(int i = 0; i < jobs.count; ){
+void jobs_forget_done(void) {
+    for(int i = 0; i < jobs.count;) {
         if(jobs.vector[i].status == J_DONE) jobs_remove(&jobs.vector[i]);
         else i++;
     }
 }
 
-Job* jobs_find(const char* spec, const char** err){
+Job* jobs_find(const char* spec, const char** err) {
     *err = NULL;
     const char* s = spec[0] == '%' ? spec + 1 : spec;
-    int cur, prev;
+    int cur = 0;
+    int prev = 0;
     find_current(&cur, &prev);
 
     int id;
-    if(s[0] == '\0' || strcmp(s, "%") == 0 || strcmp(s, "+") == 0){
-        id = cur;  // %, %%, %+ - текущее задание
-    } else if(strcmp(s, "-") == 0){
-        id = prev; // %- - предыдущее
+    if(s[0] == '\0' || strcmp(s, "%") == 0 || strcmp(s, "+") == 0) {
+        id = cur;
+    } else if(strcmp(s, "-") == 0) {
+        id = prev;
     } else {
         char* end;
-        long n = strtol(s, &end, 10);
-        if(*end != '\0' || end == s){
+        long n = strtol(s, &end, DECIMAL_BASE);
+        if(*end != '\0' || end == s) {
             *err = "job specification by command name is not supported";
             return NULL;
         }
         id = (int)n;
     }
-    for(int i = 0; i < jobs.count; i++){
+    for(int i = 0; i < jobs.count; i++) {
         if(id != 0 && jobs.vector[i].id == id) return &jobs.vector[i];
     }
     return NULL;
 }
 
-// ---------- коды возврата и ожидание ----------
-
-int status_to_code(int wstatus){
+int status_to_code(int wstatus) {
     if(WIFEXITED(wstatus)) return WEXITSTATUS(wstatus);
     if(WIFSIGNALED(wstatus)) return STATUS_SIGNAL + WTERMSIG(wstatus);
     if(WIFSTOPPED(wstatus)) return STATUS_SIGNAL + WSTOPSIG(wstatus);
     return STATUS_OK;
 }
 
-int job_exit_code(Job* job){
+int job_exit_code(Job* job) {
     if(job->status == J_STOPPED) return STATUS_SIGNAL + stop_signal(job);
     return status_to_code(job->procs[job->nprocs - 1].wstatus);
 }
 
-void job_wait(Job* job){
+bool job_wait(Job* job) {
     bool jc = job_control_active();
-    for(int k = 0; k < job->nprocs; k++){
+    for(int k = 0; k < job->nprocs; k++) {
         Proc* p = &job->procs[k];
-        // ждём, пока процесс не завершится (или не остановится, если есть управление заданиями)
-        while(p->state != P_DONE && !(jc && p->state == P_STOPPED)){
+        while(p->state != P_DONE && !(jc && p->state == P_STOPPED)) {
             int st = 0;
             pid_t r = waitpid(p->pid, &st, jc ? WUNTRACED : 0);
-            if(r < 0){
-                if(errno == EINTR) continue;
-                p->state = P_DONE; // ECHILD: процесс уже не наш
+            if(r < 0) {
+                if(errno == EINTR) {
+                    if(signals_take_sigint()) return false;
+                    continue;
+                }
+                p->state = P_DONE;
                 refresh_status(job);
                 break;
             }
             job_set_proc_status(job, k, st);
         }
     }
+    return true;
 }
 
-// вернуть терминал шеллу и восстановить его режимы
-static void take_terminal_back(void){
+static void take_terminal_back(void) {
     if(tcsetpgrp(STDIN_FILENO, shell_pgid) < 0) sh_perror("tcsetpgrp");
     if(tcsetattr(STDIN_FILENO, TCSADRAIN, &shell_settings) < 0) sh_perror("tcsetattr");
 }
 
-int job_foreground(Job* job){
+int job_foreground(Job* job) {
     job->background = false;
-    // терминал - группе задания, чтобы Ctrl+C и Ctrl+Z приходили ей
     if(tcsetpgrp(STDIN_FILENO, job->pgid) < 0) sh_perror("tcsetpgrp");
-    // будим остановленные процессы
-    for(int i = 0; i < job->nprocs; i++){
+    for(int i = 0; i < job->nprocs; i++) {
         if(job->procs[i].state == P_STOPPED) job->procs[i].state = P_RUNNING;
     }
     refresh_status(job);
     if(job_send_signal(job, SIGCONT) < 0) sh_perror("fg");
 
-    job_wait(job);
+    while(!job_wait(job)) {
+    }
     take_terminal_back();
 
     int code = job_exit_code(job);
-    if(job->status == J_DONE) jobs_remove(job); // о завершении на переднем плане не сообщаем
+    if(job->status == J_DONE) jobs_remove(job);
     return code;
 }
 
-void job_continue_bg(Job* job){
-    for(int i = 0; i < job->nprocs; i++){
+void job_continue_bg(Job* job) {
+    for(int i = 0; i < job->nprocs; i++) {
         if(job->procs[i].state == P_STOPPED) job->procs[i].state = P_RUNNING;
     }
     refresh_status(job);
     job->background = true;
-    job->order = ++order_counter; // bg делает задание текущим
+    job->order = ++order_counter;
     if(job_send_signal(job, SIGCONT) < 0) sh_perror("bg");
 }
 
-int job_send_signal(Job* job, int sig){
-    if(job->has_group) return kill(-job->pgid, sig); // вся группа сразу
-    // без управления заданиями групп нет - шлём каждому процессу
+int job_send_signal(Job* job, int sig) {
+    if(job->has_group) return kill(-job->pgid, sig);
     int rc = 0;
     int err = 0;
-    for(int i = 0; i < job->nprocs; i++){
+    for(int i = 0; i < job->nprocs; i++) {
         if(job->procs[i].state == P_DONE) continue;
-        if(kill(job->procs[i].pid, sig) < 0){
+        if(kill(job->procs[i].pid, sig) < 0) {
             rc = -1;
             err = errno;
         }

@@ -1,5 +1,3 @@
-// lexer.h - лексер: превращает текст команды в список лексем
-// (слова и операторы). Кавычки при этом удаляются.
 #ifndef LEXER_H
 #define LEXER_H
 
@@ -7,33 +5,37 @@
 #include "memory.h"
 
 typedef enum {
-    T_WORD,     // слово
-    T_IO_NUMBER, // номер дескриптора прямо перед < или > (2 в 2>file)
-    T_PIPE,      // |
-    T_AMP,       // &
-    T_SEMI,      // ;
-    T_AND,       // &&
-    T_OR,        // ||
-    T_LPAREN,    // (
-    T_RPAREN,    // )
-    T_LESS,      // <
-    T_GREAT,     // >
-    T_DGREAT,    // >>
-    T_DLESS,     // <<   here-doc
-    T_TLESS,     // <<<  here-string
-    T_LESSAND,   // <&
-    T_GREATAND,  // >&
-    T_ANDGREAT,  // &>
-    T_NEWLINE,   // перевод строки
-    T_END        // конец текста
+    T_WORD,
+    T_IO_NUMBER,
+    T_PIPE,
+    T_PIPEAND,
+    T_AMP,
+    T_SEMI,
+    T_AND,
+    T_OR,
+    T_LPAREN,
+    T_RPAREN,
+    T_LESS,
+    T_GREAT,
+    T_DGREAT,
+    T_LESSGREAT,
+    T_ANDGREAT,
+    T_ANDDGREAT,
+    T_DLESS,
+    T_TLESS,
+    T_LESSAND,
+    T_GREATAND,
+    T_NEWLINE,
+    T_END
 } TokenType;
 
 typedef struct {
     TokenType type;
-    char* value;     // слово без кавычек (T_WORD, T_IO_NUMBER)
-    char* raw;       // слово, как оно записано в строке (для сообщений)
-    bool quoted;     // в слове были кавычки или '\'
-    bool assignment; // слово вида ИМЯ=значение (присваивание bash)
+    Word word;
+    char* value;
+    char* raw;
+    bool quoted;
+    bool assignment;
 } Token;
 
 typedef struct {
@@ -43,28 +45,23 @@ typedef struct {
 } TokenList;
 
 typedef enum {
-    LEX_OK,    // текст разобран, последняя лексема - T_END
-    LEX_MORE,  // незакрытая кавычка или '\' в конце: нужна следующая строка
-    LEX_ERROR  // ошибка; текст в *error (освободить free)
+    LEX_OK,
+    LEX_MORE,
+    LEX_ERROR
 } LexResult;
 
-// разбить text на лексемы; at_eof - продолжения ввода не будет,
-// тогда незакрытая кавычка - ошибка, а не LEX_MORE
 LexResult lex_line(const char* text, bool at_eof, TokenList* out, char** error);
 
 void tokens_free(TokenList* list);
 
-// текст лексемы для сообщения об ошибке ("|", "newline", слово)
 const char* token_text(const Token* t);
 
-// лексемы в читаемом виде для --dump-tokens (освободить free)
 char* tokens_to_text(const TokenList* list);
 
-// обработать текст here-doc: если ограничитель был без кавычек,
-// '\' перед $ ` \ и переводом строки снимается, а подстановки $... - ошибка
-char* heredoc_text(const char* body, bool quoted, char** error);
+bool heredoc_word(const char* body, bool quoted, Word* out, char** error);
 
-// дописать строку s в кавычках, с \n \t \" вместо спецсимволов (отладочный вывод)
 void add_quoted(Buf* out, const char* s);
+
+void add_word_parts(Buf* out, const Word* w);
 
 #endif

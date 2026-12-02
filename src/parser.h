@@ -1,5 +1,3 @@
-// parser.h - парсер: строит дерево команд (Node) из списка лексем
-// методом рекурсивного спуска. Системных вызовов не делает.
 #ifndef PARSER_H
 #define PARSER_H
 
@@ -7,24 +5,21 @@
 #include "lexer.h"
 
 typedef enum {
-    PARSE_OK,    // *out - дерево (NULL, если строка пустая)
-    PARSE_MORE,  // команда не закончена (после | && || или внутри скобок)
-    PARSE_ERROR  // синтаксическая ошибка, текст в *error
+    PARSE_OK,
+    PARSE_MORE,
+    PARSE_ERROR
 } ParseResult;
 
-// разобрать одну командную строку; at_eof - продолжения не будет
 ParseResult parse_line(TokenList* tokens, bool at_eof, Node** out, char** error);
 
-// освободить дерево целиком
 void free_tree(Node* node);
 
-// вписать тексты here-doc в дерево по порядку (строки переходят во владение дерева)
-void fill_heredocs(Node* node, char** bodies, int* next);
+void free_argv(Node* node);
 
-// текст команды по дереву: "sleep 10 | cat" (для имени задания; освободить free)
+void fill_heredocs(Node* node, Word* bodies, int* next);
+
 char* tree_to_text(Node* node);
 
-// дерево в читаемом виде для --dump-ast (освободить free)
 char* tree_dump(Node* node);
 
 #endif

@@ -1,606 +1,686 @@
-// exec.c - исполнитель (третья фаза): обходит дерево команд и выполняет его
-// через fork, exec, pipe, dup2, waitpid. Исходный текст команды не разбирает.
-// Строки, изменённые относительно исходной версии, помечены [исправлено].
-#include "common.h" 
-#include "exec.h" 
-#include "builtins.h" 
+//  исполнитель: выполняет дерево команд через fork, exec, pipe, dup2, waitpid.
+#include "common.h"
+#include "exec.h"
+#include "builtins.h"
+#include "expand.h"
 #include "jobs.h"
-#include "memory.h" 
-#include "parser.h" // [исправлено] tree_to_text - имя для остановленного конвейера/подоболочки
-#include "common.h" 
-#include <stdio.h> 
-#include <stdlib.h> 
-#include <string.h> 
-#include <unistd.h> 
-#include <signal.h> 
-#include <errno.h> 
-#include <fcntl.h> 
-#include <time.h> 
+#include "memory.h"
+#include "parser.h"
+#include "signals.h"
+#include "state.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <time.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
-#define SAVED_FD_MIN 10 // [исправлено] копии fd для builtin кладём не ниже 10, чтобы 3>file их не затёр
+#define SAVED_FD_MIN   10 // копии fd для builtin кладём не ниже 10, чтобы 3>file их не затёр
+#define NEW_FILE_MODE  0666 // права нового файла до учёта umask
+#define SEC_PER_MIN    60          // для вывода time: 1m3.500s
+#define MS_PER_SEC     1000
+#define TIME_LINE_SIZE 64 // строка time: "sys\t9999999m59.999s\n" с запасом
+#define NS_PER_MS      1000000L
+#define US_PER_MS      1000L
 
-static bool in_bg_job = false;
-static int exec_fail_status(const char* name){ // name - имя команды для сообщения об ошибке
-    int code = (errno == ENOENT || errno == ENOTDIR) ? 127 : 126; // errno выставил неудачный execvp; нет файла -> 127, иначе 126
-    fprintf(stderr, "mysh: %s: %s\n", name, strerror(errno)); // диагностика в stderr: "mysh: имя: текст ошибки"
-    return code; // вызывающий сделает _exit(code) - это и будет статус команды
+static int exec_fail_status(const char* name) {
+    int code = (errno == ENOENT || errno == ENOTDIR) ? STATUS_NOTFOUND : STATUS_NOEXEC;
+    sh_error(name, "%s", strerror(errno));
+    return code;
 }
-// [исправлено] фоновое задание без управления заданиями (mysh < файл, -c, подоболочка):
-// по POSIX его stdin - /dev/null, иначе `cat &` в скрипте читает сам скрипт
-static void bg_stdin_devnull(void){
+
+static void bg_stdin_devnull(void) {
     int fd = open("/dev/null", O_RDONLY);
-    if(fd < 0){ sh_perror("/dev/null"); _exit(1); }
-    if(fd != STDIN_FILENO){
-        if(dup2(fd, STDIN_FILENO) < 0){ sh_perror("dup2"); _exit(1); }
-        close(fd);
+    if(fd < 0) {
+        sh_perror("/dev/null");
+        _exit(1);
+    }
+    if(fd != STDIN_FILENO) {
+        if(dup2(fd, STDIN_FILENO) < 0) {
+            sh_perror("dup2");
+            _exit(1);
+        }
+        check_call(close(fd), "close");
     }
 }
-// [исправлено] waitpid с повтором при EINTR (ТЗ: вызов, прерванный сигналом, повторяется).
-// Без этого под valgrind Ctrl+Z прерывал waitpid в подоболочке, и она шла дальше
-static pid_t wait_child(pid_t pid, int* status, int flags){
+
+static pid_t wait_child(pid_t pid, int* status, int flags) {
     pid_t r;
-    do{
+    do {
         r = waitpid(pid, status, flags);
     } while(r < 0 && errno == EINTR);
     return r;
 }
-// [исправлено] perror -> sh_perror / sh_error во всём файле: сообщения в формате ТЗ "mysh: <команда>: <сообщение>"
-static bool apply_redir(Redir* r, bool fatal){ // r - один редирект из списка; fatal - убивать ли процесс при ошибке
-    int fd; // временный дескриптор открытого файла
-    // <
-    if(r->type == R_IN){ // ввод из файла
-        fd = open(r->target, O_RDONLY); // открываем файл только для чтения
-        if(fd < 0){ // не открылся (нет файла, нет прав)
-            if(fatal){ sh_perror(r->target); _exit(1); } // потомок: сообщение и немедленный выход с кодом 1
-            fprintf(stderr, "mysh: %s: %s\n", r->target, strerror(errno)); // builtin: только сообщение
-            return false;
-        }
-        int dest = (r->src <= 0) ? 0 : r->src; // какой дескриптор подменяем: по умолчанию stdin (0), иначе явный N из N<
-        if(dup2(fd, dest) < 0){ // делаем dest копией fd (теперь чтение из dest идёт из файла)
-            close(fd); // не утекает дескриптор при ошибке
-            if(fatal){ sh_perror("dup2"); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: dup2: %s\n", strerror(errno)); // builtin: сообщение
-            return false;
-        }
-        close(fd); // оригинальный fd больше не нужен: копия живёт в dest
-    }
-    // > и >> права 0666 с учётом umask процесса
-    else if(r->type == R_OUT || r->type == R_APPEND){ // вывод в файл: перезапись или дозапись
-        int flags = O_WRONLY | O_CREAT | (r->type == R_APPEND ? O_APPEND : O_TRUNC); // только запись, создать если нет, и обрезать (>) либо дописывать в конец (>>)
-        fd = open(r->target, flags, 0666); // 0666 & ~umask - итоговые права нового файла
-        if(fd < 0){ // не открылся
-            if(fatal){ sh_perror(r->target); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: %s: %s\n", r->target, strerror(errno)); 
-            return false;
-        }
-        int dest = (r->src < 0) ? 1 : r->src; // по умолчанию stdout (1), иначе явный N из N> (например 2> ) [исправлено] было src <= 1: 0>file подменял stdout
-        if(dup2(fd, dest) < 0){ // подменяем dest файлом
-            close(fd); // закрываем, чтобы не утекал
-            if(fatal){ sh_perror("dup2"); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: dup2: %s\n", strerror(errno)); 
-            return false;
-        }
-        close(fd); // лишний дескриптор не нужен
-    }
-    // &>
-    else if(r->type == R_ALL_TO_FILE){ // и stdout, и stderr в один файл
-        fd = open(r->target, O_WRONLY | O_CREAT | O_TRUNC, 0666); // открываем с перезаписью
-        if(fd < 0){ // не открылся
-            if(fatal){ sh_perror(r->target); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: %s: %s\n", r->target, strerror(errno)); 
-            return false;
-        }
-        if(dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0){ // и 1, и 2 становятся копиями файла
-            close(fd); // закрываем
-            if(fatal){ sh_perror("dup2"); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: dup2: %s\n", strerror(errno)); 
-            return false;
-        }
-        close(fd); // оригинал не нужен
-    }
 
-    //дублирование вывода 2>&1 перенаправь std_err туда же куда и std_out
-    else if(r->type == R_DUP_OUT){ // N>&M
-        int dest = (r->src < 0) ? 1 : r->src; // что перенаправляем (N); без N - stdout [исправлено] было src <= 1
-        if(dup2(r->dup_target, dest) < 0){ // dest становится копией дескриптора M (dup_target)
-            if(fatal){ sh_perror("dup2"); _exit(1); } // потомок: выход (например M не открыт)
-            fprintf(stderr, "mysh: dup2: %s\n", strerror(errno)); 
-            return false;
-        }
-    }
-    //Дублирование ввода <&N
-    else if(r->type == R_DUP_IN){ // N<&M
-        int dest = (r->src <= 0) ? 0 : r->src; // что перенаправляем; без N - stdin
-        if(dup2(r->dup_target, dest) < 0){ // dest становится копией M
-            if(fatal){ sh_perror("dup2"); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: dup2: %s\n", strerror(errno)); 
-            return false; // ошибка
-        }
-    }
-    // <<EOF || // <<< "string smth"
-    else if(r->type == R_HEREDOC || r->type == R_HERESTR){ // текст (не файл) подаём на stdin
-        if(r->src > 0){ // heredoc/herestring бывают только для stdin
-            if(fatal){ sh_error(NULL, "ввод только в stdin"); _exit(1); } // потомок: сообщение и выход
-            fprintf(stderr, "mysh: ввод только в stdin\n"); 
-            return false;
-        }
-        int p[2]; // p[0] - конец чтения, p[1] - конец записи
-        if(pipe(p) < 0){ // создаём канал, через который "протолкнём" текст
-            if(fatal){ sh_perror("pipe"); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: pipe: %s\n", strerror(errno)); 
-            return false;
-        }
-        size_t len = strlen(r->target); // длина текста heredoc / строки herestring
-        // [исправлено] результат write проверяется (ТЗ; без этого gcc -O2 даёт предупреждение)
-        bool written = (len == 0 || write_all(p[1], r->target, len) == 0) // кладём текст в канал (ограничено размером буфера канала)
-                    && (r->type != R_HERESTR || write_all(p[1], "\n", 1) == 0); //here-string, как в bash, заканчивается переводом строки
-        close(p[1]); // закрываем запись, чтобы читатель увидел EOF после текста
-        if(!written){ // [исправлено] не удалось записать текст в канал
-            close(p[0]);
-            if(fatal){ sh_perror("write"); _exit(1); }
-            fprintf(stderr, "mysh: write: %s\n", strerror(errno));
-            return false;
-        }
-        if(dup2(p[0], STDIN_FILENO) < 0){ // stdin становится концом чтения канала
-            close(p[0]); // закрываем чтение
-            if(fatal){ sh_perror("dup2"); _exit(1); } // потомок: выход
-            fprintf(stderr, "mysh: dup2: %s\n", strerror(errno)); 
-            return false; // ошибка
-        }
-        close(p[0]); // оригинал больше не нужен
-    }
-    else { // тип редиректа неизвестен (защитная ветка)
-        if(fatal){ // потомок
-            sh_error(NULL, "неизвестный тип перенаправления");
-        } else { // builtin
-            fprintf(stderr, "mysh: неизвестный тип перенаправления\n");
-            return false;
-        }
-    }
-    return true; 
-}
-void do_one_redir(Redir* r){ //фатальная версия для потомков
-    apply_redir(r, true); // при ошибке процесс сам завершится
-}
-//"безопасная" версия для builtin без fork (см. run_builtin_with_redirs):
-//не завершает процесс интерпретатора при ошибке, а по ТЗ возвращает
-//диагностику и false, чтобы вызывающий код мог отменить команду с кодом 1
-bool do_one_redir_safe(Redir* r){
-    return apply_redir(r, false); // шелл не умирает, ошибка идёт через возвращаемое значение
-}
-int do_redirs(Redir* redir_list){ // применить весь список редиректов по порядку (порядок важен: >f 2>&1 != 2>&1 >f)
-    for(Redir* r = redir_list; r != NULL; r = r->next){ // обходим связный список
-        do_one_redir(r); // применяем очередной
-    }
-    return 0; // ошибки обрабатываются внутри (через _exit)
-}
-//вычисляет, какой именно файловый дескриптор процесса подменит данный
-//редирект (та же логика выбора dest, что и внутри apply_redir)
-static int redir_target_fd(Redir* r){
-    switch(r->type){ // выбор по типу редиректа
-        case R_IN:          return (r->src <= 0) ? 0 : r->src; // по умолчанию stdin
-        case R_OUT:
-        case R_APPEND:      return (r->src < 0) ? 1 : r->src; // по умолчанию stdout [исправлено] было src <= 1
-        case R_DUP_OUT:     return (r->src < 0) ? 1 : r->src; // по умолчанию stdout [исправлено] было src <= 1
-        case R_DUP_IN:      return (r->src <= 0) ? 0 : r->src; // по умолчанию stdin
-        case R_HEREDOC:
-        case R_HERESTR:     return 0; // всегда stdin
-        case R_ALL_TO_FILE: return -1; //особый случай - трогает сразу 1 и 2, обрабатывается отдельно
-    }
-    return -1;
-}
-//Выполнить builtin С редиректами БЕЗ fork - именно так требует ТЗ: "для
-//встроенной команды, выполняемой без конвейера, перенаправления применяются
-//в самом процессе интерпретатора: исходные дескрипторы сохраняются вызовом
-//dup, а после выполнения восстанавливаются". Раньше в этом случае код форкал
-//дочерний процесс - из-за этого, например, `cd /tmp > log.txt` реально менял
-//каталog только у уже завершившегося потомка, а сам шелл оставался на месте.
-static int run_builtin_with_redirs(Node* node){
-    int count = 0; // сколько дескрипторов нужно сохранить
-    for(Redir* r = node->redirs; r; r = r->next){ // считаем по списку редиректов
-        count += (r->type == R_ALL_TO_FILE) ? 2 : 1; // &> затрагивает два дескриптора (1 и 2), остальные - один
-    }
-    int* saved_fd = er_malloc((size_t)count * sizeof(int)); // сюда пойдут копии исходных дескрипторов (результат dup)
-    int* orig_fd  = er_malloc((size_t)count * sizeof(int)); // а тут запомним, чьими копиями они являются
-    int nsaved = 0; // сколько уже сохранено
-    //сохраняем исходные дескрипторы через dup ДО применения редиректов
-    // [исправлено] вместо dup(fd) - fcntl(fd, F_DUPFD_CLOEXEC, 10): копия получает номер >= 10,
-    // поэтому `echo hi > f 3> g` не затирает сохранённый stdout, который dup положил бы в 3
-    for(Redir* r = node->redirs; r; r = r->next){ // снова обходим список
-        if(r->type == R_ALL_TO_FILE){ // особый случай: два дескриптора
-            int fds[2] = {STDOUT_FILENO, STDERR_FILENO}; // 1 и 2
-            for(int i = 0; i < 2; i++){ // сохраняем каждый
-                orig_fd[nsaved]  = fds[i]; // запоминаем номер
-                saved_fd[nsaved] = fcntl(fds[i], F_DUPFD_CLOEXEC, SAVED_FD_MIN); // копия с тем же "хозяйством" (терминал/файл)
-                nsaved++; // следующий слот
-            }
-        } else { // обычный редирект
-            int fd = redir_target_fd(r); // какой дескриптор он заменит
-            orig_fd[nsaved]  = fd; // запоминаем номер
-            saved_fd[nsaved] = fcntl(fd, F_DUPFD_CLOEXEC, SAVED_FD_MIN); // сохраняем копию (-1, если fd не был открыт)
-            nsaved++; // следующий слот
-        }
-    }
-    //применяем сами редиректы; при первой же ошибке открытия файла -
-    //по ТЗ команда отменяется целиком, код возврата 1
-    bool ok = true; // пока всё хорошо
-    for(Redir* r = node->redirs; r; r = r->next){ // по порядку
-        if(!do_one_redir_safe(r)){ // безопасная версия: шелл не завершается
-            ok = false; // запоминаем неудачу
-            break; // дальше не применяем
-        }
-    }
-    int status = ok ? run_mybuilt(node) : 1; // выполняем builtin в ЭТОМ процессе, либо код 1 если редирект не удался
-    fflush(NULL); //критично: сбрасываем буферы ДО восстановления исходных
-                  //дескрипторов - иначе буферизованный вывод builtin'а рискует
-                  //попасть не в перенаправленный файл, а в терминал (при следующем
-                  //флаше уже после dup2 назад) или вовсе потеряться
-    //восстанавливаем исходные дескрипторы в обратном порядке
-    for(int i = nsaved - 1; i >= 0; i--){ // обратный порядок на случай нескольких редиректов одного дескриптора
-        if(saved_fd[i] < 0){ // [исправлено] fd до команды не был открыт (например 5>file) -
-            close(orig_fd[i]); // закрываем его, иначе дескриптор утечёт в шелл
-            continue;
-        }
-        dup2(saved_fd[i], orig_fd[i]); // возвращаем оригинал на место
-        close(saved_fd[i]); // закрываем сохранённую копию
-    }
-    free(saved_fd); // освобождаем массивы
-    free(orig_fd);
-    return status;
-}
-int run_command(Node* node){ // запуск одной простой команды (с аргументами и редиректами)
-    if(node->argv == NULL || node->argv[0] == NULL){ // нет ни одного слова
-        return 0; //если в узле банально аргументов нет, но как бы вышли без ошибок
-    }
-    if(is_mybuilt(node)){ // это встроенная команда (cd, exit, jobs ...)
-        //builtin без конвейера всегда выполняется в самом процессе интерпретатора -
-        //с редиректами (через dup, см. run_builtin_with_redirs) или без них
-        if(node->redirs == NULL){ // редиректов нет
-            return run_mybuilt(node); // просто вызываем
-        }
-        return run_builtin_with_redirs(node); // иначе с сохранением/восстановлением fd
-    }
-    // [исправлено] группы процессов и терминал - только при управлении заданиями, т.е. в
-    // интерактивном шелле верхнего уровня. Внутри подоболочки/конвейера команда остаётся
-    // в группе своего задания (ТЗ: все процессы задания - в одной группе), иначе
-    // kill %1 и Ctrl+Z её не достают; в неинтерактивном режиме терминал не передаётся (ТЗ)
-    bool jc = job_control_active();
-    fflush(NULL); // сбрасываем буферы ДО fork(), иначе child унаследует непропечатанный
-                   // буфер родителя и может вывести его повторно
-    pid_t pid = fork(); // создаём процесс для внешней команды
-    if(pid < 0){ // fork не удался
-        sh_perror("fork"); // сообщение
-        return 1; //вышли с ошибкой
-    }
-    if(pid == 0){ //потомок
-        if(jc){ // [исправлено] только при управлении заданиями
-            setpgid(0, 0); // создаём новую группу процессов (pgid = свой pid)
-            if(isatty(STDIN_FILENO)) tcsetpgrp(STDIN_FILENO, getpid()); // [исправлено] терминал берём и в потомке (SIGTTOU ещё игнорируется): иначе быстрый `cat` может прочитать терминал раньше родителя и получить SIGTTIN
-        }
-        signal(SIGINT, SIG_DFL); // возвращаем стандартную реакцию на Ctrl+C (шелл их игнорирует, а игнор переживает exec)
-        signal(SIGTSTP, SIG_DFL); // Ctrl+Z
-        signal(SIGQUIT, SIG_DFL); /* Ctrl+\ */
-        signal(SIGTTIN, SIG_DFL); //cat &
-        signal(SIGTTOU, SIG_DFL); // чтобы фоновая команда останавливалась при обращении к терминалу, как положено
-        if(node->redirs) do_redirs(node->redirs); // применяем редиректы (при ошибке потомок завершится)
-        execvp(node->argv[0], node->argv); // заменяем образ процесса программой; при успехе сюда не возвращаемся
-        _exit(exec_fail_status(node->argv[0])); // exec не удался: сообщение и код 126/127; _exit, чтобы не сбрасывать копию буферов родителя
-    } else { //РОДИТЕЛЬ (шелл)
-        if(jc) setpgid(pid, pid); // дублируем setpgid в родителе, чтобы не зависеть от гонки: кто раньше выполнится [исправлено] только при jc
-        if(jc && isatty(STDIN_FILENO)){ // терминал отдаём только при управлении заданиями и если есть терминал [исправлено] было !in_bg_job
-            tcsetpgrp(STDIN_FILENO, pid); //фоновые процессы не забирают терминал
-        }
-        int status = 0; //определяем на тот случай, если waitpid вышел с ошибкой, он не напишет ничего в status
-        if(wait_child(pid, &status, jc ? WUNTRACED : 0) < 0){ // ждём завершения ИЛИ остановки (WUNTRACED) потомка [исправлено] wait_child вместо waitpid; без jc остановку не ждём (как bash в подоболочке)
-            sh_perror("waitpid"); // ошибка ожидания
-            if(jc){ // возвращаем терминал шеллу [исправлено] было !in_bg_job
-                tcsetpgrp(STDIN_FILENO, shell_pgid); // передний план снова у шелла
-                tcsetattr(STDIN_FILENO, TCSADRAIN, &shell_settings); // и настройки терминала шелла
-            }
-            return 1;
-        }
-        if(jc){ // потомок завершился или остановился - забираем терминал обратно [исправлено] было !in_bg_job
-            tcsetpgrp(STDIN_FILENO, shell_pgid); // передний план у шелла
-            tcsetattr(STDIN_FILENO, TCSADRAIN, &shell_settings); // восстанавливаем режим терминала (потомок мог его испортить)
-        }
-        if(WIFSTOPPED(status)){ // процесс остановлен (Ctrl+Z), не завершён
-            //имя задания - вся команда с аргументами ("sleep 100"), а не только argv[0]
-            size_t len = 1;
-            for(int a = 0; node->argv[a]; a++) len += strlen(node->argv[a]) + 1;
-            char* name = er_malloc(len);
-            name[0] = '\0';
-            for(int a = 0; node->argv[a]; a++){
-                if(a) strcat(name, " ");
-                strcat(name, node->argv[a]);
-            }
-            Job* j = jobs_add(pid, name); // заносим в таблицу заданий (jobs_add копирует строку)
-            free(name);
-            if(j){ j->procs[0].state = P_STOPPED; j->status = J_STOPPED; } // помечаем как остановленное
-            return 128 + SIGTSTP; // статус как у сигнала остановки
-        }
-        if(WIFEXITED(status)) return(WEXITSTATUS(status)); // нормальный выход: возвращаем его код
-        if(WIFSIGNALED(status)) return 128 + WTERMSIG(status); // убит сигналом: 128 + номер сигнала
-    }
-    return 0; // сюда доходим лишь в редких случаях
-}
-//Выполнить один этап конвейера в УЖЕ созданном процессе (потомке run_pipeline).
-//Простая внешняя команда запускается через execvp прямо в этом процессе, без
-//второго fork. Раньше этап вызывал run_node -> run_command, который форкал ещё
-//раз и делал setpgid(0, 0): настоящая программа оказывалась в отдельной группе
-//вне группы конвейера (kill %n её не доставал), а процесс-прослойка забирал
-//терминал даже у ФОНОВОГО конвейера - после `sleep 100 | sleep 100 &` шелл
-//терял терминал и завершался. Остальные узлы (builtin, подшелл, вложенный
-//конвейер) выполняются через run_node. Функция не возвращается.
-static void run_stage(Node* n, char* cmdline){
-    if(n && n->type == NODE_CMD && n->argv && n->argv[0] && !is_mybuilt(n)){ // это простая ВНЕШНЯЯ команда
-        signal(SIGINT, SIG_DFL); // восстанавливаем стандартные сигналы
-        signal(SIGTSTP, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
-        signal(SIGTTIN, SIG_DFL);
-        signal(SIGTTOU, SIG_DFL);
-        if(n->redirs) do_redirs(n->redirs); // редиректы применяются ПОСЛЕ dup2 на канал, поэтому >file перекрывает канал (как в bash)
-        execvp(n->argv[0], n->argv); // запускаем программу в этом же процессе
-        _exit(exec_fail_status(n->argv[0])); // не вышло: 126/127
-    }
-    int st = run_node(n, cmdline); // builtin / подшелл / вложенный конвейер: выполняем рекурсивно
-    fflush(NULL); //_exit не сбрасывает буферы stdio - без этого вывод builtin'а в канал теряется
-    _exit(st); // завершаем этот процесс-этап с полученным статусом
-}
-//реализуем наш конвейер
-//Дерево конвейера строится с уклоном влево: a | b | c  ->  PIPE(PIPE(a, b), c).
-//Раньше левая часть запускалась как отдельный процесс-шелл, который сам запускал
-//вложенный конвейер: при 3+ командах в ps появлялся лишний процесс mybash, а команды
-//оказывались в разных группах процессов. Теперь дерево сначала "разворачивается" в
-//плоский массив этапов, и для каждого этапа создаётся ровно один процесс - как в bash.
-int run_pipeline(Node* node, bool flag_bg, char* cmdline, pid_t* out_pgid){ // flag_bg - запуск в фоне; out_pgid - вернуть группу вызывающему
-    bool jc = job_control_active(); // [исправлено] группа и терминал - только при управлении заданиями (см. run_command)
-    int count = 1; // число этапов = число символов | плюс 1
-    for(Node* t = node; t && t->type == NODE_PIPE; t = t->left) count++; // идём вниз по левой ветке и считаем
-
-    Node** stages = er_malloc((size_t)count * sizeof(Node*)); // этапы слева направо
-    Node* t = node; // текущий узел при разворачивании
-    for(int i = count - 1; i >= 1; i--){ // правые потомки - это этапы с конца
-        stages[i] = t->right;
-        t = t->left;
-    }
-    stages[0] = t; // самый левый этап - не PIPE-узел
-
-    int npipes = count - 1; // между этапами - по одному каналу
-    int (*fds)[2] = er_malloc((size_t)npipes * sizeof(int[2])); // fds[i] - канал между этапом i и i+1
-    for(int i = 0; i < npipes; i++){ // создаём все каналы заранее
-        if(pipe(fds[i]) < 0){
-            sh_perror("pipe");
-            for(int k = 0; k < i; k++){ close(fds[k][0]); close(fds[k][1]); } // закрываем уже созданные
-            free(fds); free(stages);
-            return 1;
-        }
-    }
-
-    pid_t* pids = er_malloc((size_t)count * sizeof(pid_t)); // pid каждого этапа
-    pid_t pg = 0; // группа процессов конвейера = pid первого этапа
-    int started = 0; // сколько этапов реально запущено
-    for(int i = 0; i < count; i++){
-        fflush(NULL); // сброс буферов перед fork
-        pid_t pid = fork(); // один процесс на этап
-        if(pid < 0){ // fork не удался
-            sh_perror("fork");
-            break; // уже запущенные этапы доработают сами, ниже закроем каналы и подождём их
-        }
-        if(pid == 0){ // ---- потомок: этап номер i ----
-            if(jc) setpgid(0, i == 0 ? 0 : pg); // первый становится лидером новой группы, остальные входят в неё [исправлено] только при jc
-            if(flag_bg) in_bg_job = true; // фон: больше не трогаем терминал (и все наши потомки тоже)
-            if(jc && !in_bg_job) tcsetpgrp(STDIN_FILENO, i == 0 ? getpid() : pg); // передний план: терминал группе конвейера [исправлено] только при jc
-            signal(SIGINT, SIG_DFL); // стандартные реакции на Ctrl+C / Ctrl+Z
-            signal(SIGTSTP, SIG_DFL);
-            if(flag_bg && !jc && i == 0) bg_stdin_devnull(); // [исправлено] фон без управления заданиями: stdin из /dev/null
-            if(i > 0) dup2(fds[i - 1][0], STDIN_FILENO); // ввод - из канала слева
-            if(i < npipes) dup2(fds[i][1], STDOUT_FILENO); // вывод - в канал справа
-            for(int k = 0; k < npipes; k++){ close(fds[k][0]); close(fds[k][1]); } // оригиналы закрываем, иначе читатель не получит EOF
-            run_stage(stages[i], cmdline); // выполняем этап (не возвращается)
-        }
-        if(i == 0) pg = pid; // группа конвейера - pid первого процесса
-        if(jc) setpgid(pid, pg); // родитель тоже ставит группу (защита от гонки) [исправлено] только при jc
-        pids[i] = pid;
-        started++;
-    }
-
-    for(int k = 0; k < npipes; k++){ close(fds[k][0]); close(fds[k][1]); } // родителю каналы не нужны: иначе читатель не увидит EOF
-    free(fds);
-    free(stages);
-    if(out_pgid) *out_pgid = pg; // сообщаем группу вызывающему
-
-    int result = 0;
-    if(started < count){ // не все этапы запущены (ошибка fork)
-        for(int i = 0; i < started; i++) wait_child(pids[i], NULL, 0); // [исправлено] wait_child
-        free(pids);
-        return 1;
-    }
-
-    if(flag_bg){ // фоновый конвейер: не ждём
-        Job* newjob = jobs_add(pg, cmdline); // регистрируем задание
-        job_set_procs(newjob, pids, count); // и запоминаем pid каждого этапа конвейера
-        if(jc) fprintf(stderr, "[%d] %d\n", jobs.vector[jobs.count -1].id, pg); // печатаем "[номер] pgid" [исправлено] как bash: только в интерактивном шелле и в stderr
-        free(pids);
-        return 0; // статус 0
-    }
-
-    // [исправлено] ждём с WUNTRACED (ТЗ): по Ctrl+Z конвейер становится остановленным
-    // заданием; раньше шелл навсегда зависал в waitpid на остановленном процессе
-    int* statuses = er_malloc((size_t)count * sizeof(int)); // статус каждого этапа
-    bool stopped = false; // остановлен ли хоть один этап
-    for(int i = 0; i < count; i++){ // передний план: ждём все этапы
-        int status = 0;
-        if(wait_child(pids[i], &status, jc ? WUNTRACED : 0) < 0){ // [исправлено] wait_child
-            sh_perror("waitpid");
-            if(i == count - 1) result = 1;
-            statuses[i] = 0;
-            continue;
-        }
-        statuses[i] = status;
-        if(WIFSTOPPED(status)) stopped = true;
-        if(i == count - 1){ // статус конвейера = статус последнего этапа
-            if(WIFEXITED(status)) result = WEXITSTATUS(status);
-            else if(WIFSIGNALED(status)) result = 128 + WTERMSIG(status);
-        }
-    }
-    if(jc){ // [исправлено] вернуть терминал шеллу: иначе следующее чтение команды даёт EIO и шелл завершается
-        tcsetpgrp(STDIN_FILENO, shell_pgid);
-        tcsetattr(STDIN_FILENO, TCSADRAIN, &shell_settings);
-    }
-    if(stopped){ // [исправлено] остановленный конвейер - в таблицу заданий
-        char* name = tree_to_text(node); // "sleep 30 | cat"
-        Job* j = jobs_add(pg, name);
-        free(name);
-        job_set_procs(j, pids, count);
-        for(int i = 0; i < count; i++) job_set_proc_status(j, i, statuses[i]); // кто остановлен, кто уже завершился
-        result = 128 + SIGTSTP; // как у run_command
-    }
-    free(statuses);
-    free(pids);
-    return result;
+static void parent_setpgid(pid_t pid, pid_t pg) {
+    if(setpgid(pid, pg) < 0 && errno != EACCES && errno != ESRCH) sh_perror("setpgid");
 }
 
-int run_minishell(Node* node, bool flag_bg, char* cmdline, pid_t* out_pgid){ // подшелл ( ... )
-    bool jc = job_control_active(); // [исправлено] см. run_command
-    fflush(NULL); // сброс буферов
-    pid_t pid = fork(); // подшелл - отдельный процесс (изоляция cd, переменных)
-    if(pid < 0){ // fork не удался
-        sh_perror("fork");
-        return 1;
+static void give_terminal(pid_t pg) {
+    check_call(tcsetpgrp(STDIN_FILENO, pg), "tcsetpgrp");
+}
+
+static void take_terminal_back(void) {
+    check_call(tcsetpgrp(STDIN_FILENO, shell_pgid), "tcsetpgrp");
+    check_call(tcsetattr(STDIN_FILENO, TCSADRAIN, &shell_settings), "tcsetattr");
+}
+
+static bool redir_fail(const char* what, bool fatal) {
+    sh_perror(what);
+    if(fatal) _exit(1);
+    return false;
+}
+
+static bool open_onto(Redir* r, int flags, int dest, int dest2, bool fatal) {
+    int fd = open(r->target, flags, NEW_FILE_MODE);
+    if(fd < 0) return redir_fail(r->target, fatal);
+    if(dup2(fd, dest) < 0 || (dest2 >= 0 && dup2(fd, dest2) < 0)) {
+        int err = errno;
+        if(fd != dest && fd != dest2) check_call(close(fd), "close");
+        errno = err;
+        return redir_fail("dup2", fatal);
     }
-    if(pid == 0){ // потомок-подшелл 
-        if(jc) setpgid(0, 0); // своя группа [исправлено] только при jc
-        pid_t pg = getpid(); // её номер
-        if(flag_bg) in_bg_job = true; // фон - без терминала
-        if(jc && !in_bg_job) tcsetpgrp(STDIN_FILENO, pg); // передний план - терминал группе [исправлено] только при jc
-        signal(SIGINT, SIG_DFL); signal(SIGTSTP, SIG_DFL); // стандартные реакции
-        if(flag_bg && !jc) bg_stdin_devnull(); // [исправлено] фон без управления заданиями: stdin из /dev/null
-        if(node->redirs) do_redirs(node->redirs); // редиректы подшелла ( ... ) > file
-        int st = run_node(node->left, cmdline); // выполняем содержимое скобок
-        fflush(NULL); //_exit не сбрасывает буферы stdio - иначе вывод builtin'а в канал/файл теряется
-        _exit(st); // выходим с его статусом
-    } else { //родитель 
-        if(jc) setpgid(pid, pid); // группа и со стороны родителя [исправлено] только при jc
-        if(out_pgid) *out_pgid = pid; // возвращаем pgid
-        if(flag_bg){ // в фоне - не ждём
-            jobs_add(pid, cmdline); // регистрируем задание
-            if(jc) fprintf(stderr, "[%d] %d\n", jobs.vector[jobs.count -1].id, pid); // "[номер] pid" [исправлено] только в интерактивном шелле, в stderr
-            return 0;
-        } else { // на переднем плане - ждём
-            int status = 0;
-            if(wait_child(pid, &status, jc ? WUNTRACED : 0) < 0){ // ждём подшелл [исправлено] WUNTRACED (ТЗ), wait_child
-                sh_perror("waitpid");
-                return 1;
-            }
-            if(jc){ // [исправлено] вернуть терминал шеллу (иначе после `(echo hi)` шелл получает EIO)
-                tcsetpgrp(STDIN_FILENO, shell_pgid);
-                tcsetattr(STDIN_FILENO, TCSADRAIN, &shell_settings);
-            }
-            if(WIFSTOPPED(status)){ // [исправлено] Ctrl+Z: подоболочка - остановленное задание
-                char* name = tree_to_text(node); // "( sleep 10; echo x )"
-                Job* j = jobs_add(pid, name);
-                free(name);
-                job_set_proc_status(j, 0, status);
-                return 128 + SIGTSTP;
-            }
-            if(WIFEXITED(status)) return(WEXITSTATUS(status)); // код выхода подшелла
-            if(WIFSIGNALED(status)) return 128 + WTERMSIG(status); // убит сигналом
-        }
+    if(fd != dest && fd != dest2) check_call(close(fd), "close");
+    return true;
+}
+
+static int text_to_pipe(const char* text, size_t len, bool newline, const char** what) {
+    int p[2];
+    *what = "pipe";
+    if(pipe(p) < 0) return -1;
+    *what = "write";
+    bool written = (len == 0 || write_all(p[1], text, len) == 0) && (!newline || write_all(p[1], "\n", 1) == 0);
+    int err = errno;
+    check_call(close(p[1]), "close");
+    if(!written) {
+        check_call(close(p[0]), "close");
+        errno = err;
+        return -1;
+    }
+    return p[0];
+}
+
+static int text_to_tempfile(const char* text, size_t len, bool newline, const char** what) {
+    const char* dir = getenv("TMPDIR");
+    Buf path;
+    buf_init(&path);
+    buf_printf(&path, "%s/" SHELL_NAME "-heredoc-XXXXXX", (dir && dir[0]) ? dir : "/tmp");
+    *what = "mkstemp";
+    int fd = mkstemp(path.data);
+    if(fd >= 0 && unlink(path.data) < 0) sh_perror("unlink");
+    buf_free(&path);
+    if(fd < 0) return -1;
+    *what = "write";
+    if(write_all(fd, text, len) < 0 || (newline && write_all(fd, "\n", 1) < 0) || lseek(fd, 0, SEEK_SET) < 0) {
+        int err = errno;
+        check_call(close(fd), "close");
+        errno = err;
+        return -1;
+    }
+    return fd;
+}
+
+static bool apply_text_input(Redir* r, bool fatal) {
+    if(r->src > 0) {
+        sh_error(NULL, "ввод только в stdin");
+        if(fatal) _exit(1);
+        return false;
+    }
+    size_t len = strlen(r->target);
+    bool newline = (r->type == R_HERESTR);
+    const char* what = NULL;
+    int fd = (len + 1 <= PIPE_BUF) ? text_to_pipe(r->target, len, newline, &what)
+                                   : text_to_tempfile(r->target, len, newline, &what);
+    if(fd < 0) return redir_fail(what, fatal);
+    if(dup2(fd, STDIN_FILENO) < 0) {
+        int err = errno;
+        check_call(close(fd), "close");
+        errno = err;
+        return redir_fail("dup2", fatal);
+    }
+    check_call(close(fd), "close");
+    return true;
+}
+
+static bool apply_redir(Redir* r, bool fatal) {
+    if(r->type == R_IN) {
+        int dest = (r->src <= 0) ? 0 : r->src;
+        return open_onto(r, O_RDONLY, dest, -1, fatal);
+    }
+    if(r->type == R_RDWR) {
+        int dest = (r->src <= 0) ? 0 : r->src;
+        return open_onto(r, O_RDWR | O_CREAT, dest, -1, fatal);
+    }
+    if(r->type == R_OUT || r->type == R_APPEND) {
+        int flags = O_WRONLY | O_CREAT | (r->type == R_APPEND ? O_APPEND : O_TRUNC);
+        int dest = (r->src < 0) ? 1 : r->src;
+        return open_onto(r, flags, dest, -1, fatal);
+    }
+    if(r->type == R_ALL_TO_FILE || r->type == R_ALL_APPEND) {
+        int flags = O_WRONLY | O_CREAT | (r->type == R_ALL_APPEND ? O_APPEND : O_TRUNC);
+        return open_onto(r, flags, STDOUT_FILENO, STDERR_FILENO, fatal);
+    }
+    if(r->type == R_DUP_OUT || r->type == R_DUP_IN) {
+        int dest = r->src;
+        if(dest < 0) dest = (r->type == R_DUP_OUT) ? 1 : 0;
+        if(dup2(r->dup_target, dest) < 0) return redir_fail("dup2", fatal);
+        return true;
+    }
+    if(r->type == R_HEREDOC || r->type == R_HERESTR) return apply_text_input(r, fatal);
+    sh_error(NULL, "неизвестный тип перенаправления");
+    if(fatal) _exit(1);
+    return false;
+}
+
+void do_one_redir(Redir* r) {
+    apply_redir(r, true);
+}
+
+bool do_one_redir_safe(Redir* r) {
+    return apply_redir(r, false);
+}
+
+int do_redirs(Redir* redir_list) {
+    for(Redir* r = redir_list; r != NULL; r = r->next) {
+        do_one_redir(r);
     }
     return 0;
 }
-//самая главная функция в нашем коде, именно ради нее и было все написано
-// [исправлено] код каждой выполненной команды пишется в last_status:
-// по ТЗ exit без аргумента возвращает код последней команды (`false; exit` -> 1)
-int run_node(Node* node, char* cmdline){ // обход дерева разбора; cmdline - исходная строка (для имени задания)
-    if(!node) return 0; // пустое дерево - успех
-    if(node->type == NODE_CMD) return last_status = run_command(node); // простая команда
-    else if(node->type == NODE_PIPE) return last_status = run_pipeline(node, false, cmdline, NULL); // конвейер на переднем плане
-    else if(node->type == NODE_AND){ // a && b
-        int status = run_node(node->left, cmdline); // выполняем левую часть
-        if(status == 0) status = run_node(node->right, cmdline); // правую - только при успехе левой
-        return status; // статус последней выполненной
+
+static int redir_target_fd(Redir* r) {
+    switch(r->type) {
+        case R_IN:
+        case R_RDWR: return (r->src <= 0) ? 0 : r->src;
+        case R_OUT:
+        case R_APPEND:
+        case R_DUP_OUT: return (r->src < 0) ? 1 : r->src;
+        case R_DUP_IN: return (r->src <= 0) ? 0 : r->src;
+        case R_HEREDOC:
+        case R_HERESTR: return 0;
+        case R_ALL_TO_FILE:
+        case R_ALL_APPEND: return -1;
     }
-    else if(node->type == NODE_OR){ // a || b
-        int status = run_node(node->left, cmdline); // левая часть
-        if(status != 0) status = run_node(node->right, cmdline); // правая - только при неудаче левой
-        return status;
+    return -1;
+}
+
+typedef struct {
+    int* saved;
+    int* orig;
+    int count;
+} SavedFds;
+
+static bool save_fds(Redir* list, SavedFds* sv) {
+    int count = 0;
+    for(Redir* r = list; r; r = r->next) {
+        count += (redir_target_fd(r) < 0) ? 2 : 1;
     }
-    else if(node->type == NODE_SEQ){ // a ; b
-        run_node(node->left, cmdline); // статус левой игнорируется
-        return run_node(node->right, cmdline); // результат - статус правой
+    sv->saved = er_malloc((size_t)count * sizeof(int));
+    sv->orig = er_malloc((size_t)count * sizeof(int));
+    sv->count = 0;
+    bool ok = true;
+    for(Redir* r = list; r; r = r->next) {
+        int fds[2] = { redir_target_fd(r), -1 };
+        if(fds[0] < 0) {
+            fds[0] = STDOUT_FILENO;
+            fds[1] = STDERR_FILENO;
+        }
+        for(int i = 0; i < 2 && fds[i] >= 0; i++) {
+            int copy = fcntl(fds[i], F_DUPFD_CLOEXEC, SAVED_FD_MIN);
+            if(copy < 0 && errno != EBADF) {
+                sh_perror("fcntl");
+                ok = false;
+            }
+            sv->orig[sv->count] = fds[i];
+            sv->saved[sv->count] = copy;
+            sv->count++;
+        }
     }
-    else if(node->type == NODE_BG){ // a &
-        int tmp = 0; pid_t pgid = -1; // статус запуска (не используется) и pgid задания
-        if(node->left->type == NODE_PIPE){ // фоновый конвейер
-            tmp = run_pipeline(node->left, true, cmdline, &pgid);
-            struct timespec now; // момент запуска
-            clock_gettime(CLOCK_MONOTONIC, &now); // монотонные часы (не зависят от перевода времени)
-            add_ms(now, BG_BLOCK_MS, &bg_until); // на короткое время блокируем приглашение, чтобы вывод "[1] pid" не затёрся
+    return ok;
+}
+
+static void restore_fds(SavedFds* sv) {
+    for(int i = sv->count - 1; i >= 0; i--) {
+        if(sv->saved[i] < 0) {
+            if(close(sv->orig[i]) < 0 && errno != EBADF) sh_perror("close");
+            continue;
         }
-        else if(node->left->type == NODE_MINISHELL){ // фоновый подшелл ( ... ) &
-            tmp = run_minishell(node->left, true, cmdline, &pgid);// запускаем в фоне
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            add_ms(now, BG_BLOCK_MS, &bg_until);
-        }
-        else if(node->left->type == NODE_CMD){ // фоновая простая команда
-            bool jc = job_control_active(); // [исправлено] см. run_command
-            fflush(NULL); // сброс буферов
-            pid_t pid = fork(); // отдельный процесс
-            if(pid < 0){ // fork не удался
-                sh_perror("fork");
-                return 1;
-            }
-            else if(pid == 0){ //потомок
-                if(jc) setpgid(0, 0); // своя группа (не передний план) [исправлено] только при jc
-                signal(SIGINT, SIG_DFL); // стандартные сигналы
-                signal(SIGTSTP, SIG_DFL);
-                signal(SIGQUIT, SIG_DFL);
-                signal(SIGTTIN, SIG_DFL); // [исправлено] иначе `cat &` получает EIO вместо остановки "Stopped (tty input)"
-                signal(SIGTTOU, SIG_DFL); // [исправлено] (ТЗ: в потомке все сигналы - по умолчанию до exec)
-                if(!jc) bg_stdin_devnull(); // [исправлено] фон без управления заданиями: stdin из /dev/null
-                Node* cmd = node->left; // сама команда
-                if(cmd->redirs) do_redirs(cmd->redirs); // редиректы
-                if(is_mybuilt(cmd)){ // builtin в фоне - выполняется в этом потомке
-                    int built_command = run_mybuilt(cmd);
-                    fflush(NULL); // та же причина: без сброса буферов вывод в редирект теряется
-                    _exit(built_command);
-                }
-                execvp(cmd->argv[0], cmd->argv); // внешняя команда
-                _exit(exec_fail_status(cmd->argv[0])); // не вышло: 126/127
-            }
-            else { //родитель 
-                if(jc) setpgid(pid, pid); // группа и с этой стороны [исправлено] только при jc
-                jobs_add(pid, cmdline); // регистрируем задание
-                if(jc) fprintf(stderr, "[%d] %d\n", jobs.vector[jobs.count -1].id, pid); // "[номер] pid" [исправлено] только в интерактивном шелле, в stderr
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                add_ms(now, BG_BLOCK_MS, &bg_until);
-            }
-        }
-        else {
-            //&&, ||, ; (и всё прочее) под &: выражение выполняется целиком в фоновом
-            //подшелле. run_minishell исполняет node->left УЗЛА-подшелла, поэтому
-            //оборачиваем выражение во временный узел NODE_MINISHELL. Раньше сюда
-            //передавался сам узел AND/OR/SEQ, и в фоне выполнялась только его левая часть
-            Node wrapper; // временный узел на стеке
-            memset(&wrapper, 0, sizeof(wrapper)); // обнуляем все поля (redirs = NULL и т.д.)
-            wrapper.type = NODE_MINISHELL; // притворяемся подшеллом
-            wrapper.left = node->left; // внутри - всё выражение
-            tmp = run_minishell(&wrapper, true, cmdline, &pgid); // запускаем в фоне
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            add_ms(now, BG_BLOCK_MS, &bg_until);
-        }
-        (void)tmp; // подавляем предупреждение "переменная не используется"
-        last_status = 0; // [исправлено] запуск в фоне - код 0 (`false & exit` -> 0)
-        if(node->right) return run_node(node->right, cmdline); // после & может идти продолжение (a & b)
+        check_call(dup2(sv->saved[i], sv->orig[i]), "dup2");
+        check_call(close(sv->saved[i]), "close");
+    }
+    free(sv->saved);
+    free(sv->orig);
+}
+
+static int run_builtin_with_redirs(Node* node, char* cmdline) {
+    SavedFds sv;
+    bool ok = save_fds(node->redirs, &sv);
+    for(Redir* r = node->redirs; r && ok; r = r->next) {
+        ok = do_one_redir_safe(r);
+    }
+    int status = 1;
+    if(ok) status = (node->type == NODE_GROUP) ? run_node(node->left, cmdline) : run_mybuilt(node);
+    if(fflush(NULL) == EOF) clearerr(stdout);
+    restore_fds(&sv);
+    return status;
+}
+
+static int redirect_shell(Node* node) {
+    for(Redir* r = node->redirs; r; r = r->next) {
+        if(!do_one_redir_safe(r)) return 1;
+    }
+    return 0;
+}
+
+static int exit_code(int status) {
+    if(WIFEXITED(status)) return WEXITSTATUS(status);
+    if(WIFSIGNALED(status)) return STATUS_SIGNAL + WTERMSIG(status);
+    return 0;
+}
+
+[[noreturn]] static void exec_child(Node* node, bool jc) {
+    if(jc) {
+        check_call(setpgid(0, 0), "setpgid");
+        if(isatty(STDIN_FILENO)) give_terminal(getpid());
+    }
+    signals_child_defaults();
+    if(node->redirs) do_redirs(node->redirs);
+    execvp(node->argv[0], node->argv);
+    _exit(exec_fail_status(node->argv[0]));
+}
+
+static int register_stopped_command(Node* node, pid_t pid) {
+    Buf name;
+    buf_init(&name);
+    for(int a = 0; node->argv[a]; a++) {
+        if(a) buf_add_char(&name, ' ');
+        buf_add_str(&name, node->argv[a]);
+    }
+    Job* j = jobs_add(pid, name.data);
+    buf_free(&name);
+    if(j) {
+        j->procs[0].state = P_STOPPED;
+        j->status = J_STOPPED;
+    }
+    return STATUS_SIGNAL + SIGTSTP;
+}
+
+int run_command(Node* node) {
+    if(!expand_command(node)) return 1;
+    if(node->argv == NULL || node->argv[0] == NULL) {
         return 0;
     }
-    else if(node->type == NODE_MINISHELL) return last_status = run_minishell(node, false, cmdline, NULL); // подшелл на переднем плане
-    else {
+    if(is_mybuilt(node)) {
+        if(node->redirs == NULL) {
+            return run_mybuilt(node);
+        }
+        if(is_exec_builtin(node) && node->argv[1] == NULL) return redirect_shell(node);
+        return run_builtin_with_redirs(node, NULL);
+    }
+    bool jc = job_control_active();
+    if(fflush(NULL) == EOF) clearerr(stdout);
+    pid_t pid = fork();
+    if(pid < 0) {
+        sh_perror("fork");
         return 1;
     }
+    if(pid == 0) exec_child(node, jc);
+    if(jc) parent_setpgid(pid, pid);
+    if(jc && isatty(STDIN_FILENO)) give_terminal(pid);
+    int status = 0;
+    int rc = wait_child(pid, &status, jc ? WUNTRACED : 0);
+    if(rc < 0) sh_perror("waitpid");
+    if(jc) take_terminal_back();
+    if(rc < 0) return 1;
+    if(WIFSTOPPED(status)) return register_stopped_command(node, pid);
+    return exit_code(status);
+}
+
+[[noreturn]] static void run_stage(Node* n, char* cmdline) {
+    if(n && n->type == NODE_CMD && !expand_command(n)) _exit(1);
+    if(n && n->type == NODE_CMD && n->argv && n->argv[0] && !is_mybuilt(n)) {
+        signals_child_defaults();
+        if(n->redirs) do_redirs(n->redirs);
+        execvp(n->argv[0], n->argv);
+        _exit(exec_fail_status(n->argv[0]));
+    }
+    int st = run_node(n, cmdline);
+    if(fflush(NULL) == EOF) clearerr(stdout);
+    _exit(st);
+}
+
+static void close_pipes(int (*fds)[2], int npipes) {
+    for(int k = 0; k < npipes; k++) {
+        check_call(close(fds[k][0]), "close");
+        check_call(close(fds[k][1]), "close");
+    }
+}
+
+static void connect_stage(int (*fds)[2], int npipes, int i) {
+    if(i > 0 && dup2(fds[i - 1][0], STDIN_FILENO) < 0) {
+        sh_perror("dup2");
+        _exit(1);
+    }
+    if(i < npipes && dup2(fds[i][1], STDOUT_FILENO) < 0) {
+        sh_perror("dup2");
+        _exit(1);
+    }
+    close_pipes(fds, npipes);
+}
+
+static void announce_background(pid_t pid) {
+    Buf msg;
+    buf_init(&msg);
+    buf_printf(&msg, "[%d] %d\n", jobs.vector[jobs.count - 1].id, (int)pid);
+    put_stderr(msg.data);
+    buf_free(&msg);
+}
+
+static int wait_pipeline(Node* node, pid_t* pids, int count, bool jc) {
+    int* statuses = er_malloc((size_t)count * sizeof(int));
+    bool stopped = false;
+    int result = 0;
+    for(int i = 0; i < count; i++) {
+        statuses[i] = 0;
+        if(wait_child(pids[i], &statuses[i], jc ? WUNTRACED : 0) < 0) {
+            sh_perror("waitpid");
+            if(i == count - 1) result = 1;
+            continue;
+        }
+        if(WIFSTOPPED(statuses[i])) stopped = true;
+        if(i == count - 1) result = exit_code(statuses[i]);
+    }
+    if(jc) take_terminal_back();
+    if(stopped) {
+        char* name = tree_to_text(node);
+        Job* j = jobs_add(pids[0], name);
+        free(name);
+        job_set_procs(j, pids, count);
+        for(int i = 0; i < count; i++) job_set_proc_status(j, i, statuses[i]);
+        result = STATUS_SIGNAL + SIGTSTP;
+    }
+    free(statuses);
+    return result;
+}
+
+static bool make_pipes(int (*fds)[2], int npipes) {
+    for(int i = 0; i < npipes; i++) {
+        if(pipe(fds[i]) < 0) {
+            sh_perror("pipe");
+            close_pipes(fds, i);
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    Node** stages;
+    int count;
+    int (*fds)[2];
+    int npipes;
+    pid_t* pids;
+    pid_t pg;
+    bool jc;
+    bool bg;
+    char* cmdline;
+} Pipeline;
+
+static Node** flatten_pipeline(Node* node, int* count) {
+    *count = 1;
+    for(Node* t = node; t && t->type == NODE_PIPE; t = t->left) (*count)++;
+    Node** stages = er_malloc((size_t)*count * sizeof(Node*));
+    Node* t = node;
+    for(int i = *count - 1; i >= 1; i--) {
+        stages[i] = t->right;
+        t = t->left;
+    }
+    stages[0] = t;
+    return stages;
+}
+
+[[noreturn]] static void pipeline_child(Pipeline* p, int i) {
+    pid_t group = (i == 0) ? getpid() : p->pg;
+    if(p->jc) check_call(setpgid(0, group), "setpgid");
+    if(p->jc && !p->bg) give_terminal(group);
+    signals_child_defaults();
+    if(p->bg && !p->jc && i == 0) bg_stdin_devnull();
+    connect_stage(p->fds, p->npipes, i);
+    Node* stage = p->stages[i];
+    free(p->fds);
+    free(p->stages);
+    free(p->pids);
+    run_stage(stage, p->cmdline);
+}
+
+static int start_stages(Pipeline* p) {
+    for(int i = 0; i < p->count; i++) {
+        if(fflush(NULL) == EOF) clearerr(stdout);
+        pid_t pid = fork();
+        if(pid < 0) {
+            sh_perror("fork");
+            return i;
+        }
+        if(pid == 0) pipeline_child(p, i);
+        if(i == 0) p->pg = pid;
+        if(p->jc) parent_setpgid(pid, p->pg);
+        p->pids[i] = pid;
+    }
+    return p->count;
+}
+
+int run_pipeline(Node* node, bool flag_bg, char* cmdline, pid_t* out_pgid) {
+    Pipeline p = { 0 };
+    p.jc = job_control_active();
+    p.bg = flag_bg;
+    p.cmdline = cmdline;
+    p.stages = flatten_pipeline(node, &p.count);
+    p.npipes = p.count - 1;
+    p.fds = er_malloc((size_t)p.npipes * sizeof(int[2]));
+    if(!make_pipes(p.fds, p.npipes)) {
+        free(p.fds);
+        free(p.stages);
+        return 1;
+    }
+    p.pids = er_malloc((size_t)p.count * sizeof(pid_t));
+    int started = start_stages(&p);
+
+    close_pipes(p.fds, p.npipes);
+    free(p.fds);
+    free(p.stages);
+    if(out_pgid) *out_pgid = p.pg;
+
+    int result = 0;
+    if(started < p.count) {
+        for(int i = 0; i < started; i++) {
+            if(wait_child(p.pids[i], NULL, 0) < 0) sh_perror("waitpid");
+        }
+        result = 1;
+    } else if(flag_bg) {
+        Job* newjob = jobs_add(p.pg, cmdline);
+        job_set_procs(newjob, p.pids, p.count);
+        if(p.jc) announce_background(p.pg);
+    } else {
+        result = wait_pipeline(node, p.pids, p.count, p.jc);
+    }
+    free(p.pids);
+    return result;
+}
+
+[[noreturn]] static void subshell_child(Node* node, bool flag_bg, bool jc, char* cmdline) {
+    if(jc) check_call(setpgid(0, 0), "setpgid");
+    if(jc && !flag_bg) give_terminal(getpid());
+    signals_child_defaults();
+    if(flag_bg && !jc) bg_stdin_devnull();
+    if(!expand_redirs(node->redirs)) _exit(1);
+    if(node->redirs) do_redirs(node->redirs);
+    int st = run_node(node->left, cmdline);
+    if(fflush(NULL) == EOF) clearerr(stdout);
+    _exit(st);
+}
+
+int run_minishell(Node* node, bool flag_bg, char* cmdline, pid_t* out_pgid) {
+    bool jc = job_control_active();
+    if(fflush(NULL) == EOF) clearerr(stdout);
+    pid_t pid = fork();
+    if(pid < 0) {
+        sh_perror("fork");
+        return 1;
+    }
+    if(pid == 0) subshell_child(node, flag_bg, jc, cmdline);
+    if(jc) parent_setpgid(pid, pid);
+    if(out_pgid) *out_pgid = pid;
+    if(flag_bg) {
+        jobs_add(pid, cmdline);
+        if(jc) announce_background(pid);
+        return 0;
+    }
+    int status = 0;
+    if(wait_child(pid, &status, jc ? WUNTRACED : 0) < 0) {
+        sh_perror("waitpid");
+        return 1;
+    }
+    if(jc) take_terminal_back();
+    if(WIFSTOPPED(status)) {
+        char* name = tree_to_text(node);
+        Job* j = jobs_add(pid, name);
+        free(name);
+        job_set_proc_status(j, 0, status);
+        return STATUS_SIGNAL + SIGTSTP;
+    }
+    return exit_code(status);
+}
+
+static int run_group(Node* node, char* cmdline) {
+    if(!expand_redirs(node->redirs)) return 1;
+    if(node->redirs == NULL) return run_node(node->left, cmdline);
+    return run_builtin_with_redirs(node, cmdline);
+}
+
+static long elapsed_ms(struct timeval from, struct timeval to) {
+    return (to.tv_sec - from.tv_sec) * MS_PER_SEC + (to.tv_usec - from.tv_usec) / US_PER_MS;
+}
+
+static void print_time_line(const char* what, long ms) {
+    char line[TIME_LINE_SIZE];
+    long ms_per_min = (long)SEC_PER_MIN * MS_PER_SEC;
+    long minutes = ms / ms_per_min;
+    long rest = ms % ms_per_min;
+    (void)snprintf(line, sizeof(line), "%s\t%ldm%ld.%03lds\n", what, minutes, rest / MS_PER_SEC, rest % MS_PER_SEC);
+    put_stderr(line);
+}
+
+static int run_timed(Node* node, char* cmdline) {
+    struct timespec t0;
+    struct timespec t1;
+    struct rusage self0;
+    struct rusage self1;
+    struct rusage kids0;
+    struct rusage kids1;
+    check_call(clock_gettime(CLOCK_MONOTONIC, &t0), "clock_gettime");
+    check_call(getrusage(RUSAGE_SELF, &self0), "getrusage");
+    check_call(getrusage(RUSAGE_CHILDREN, &kids0), "getrusage");
+
+    int status = run_node(node->left, cmdline);
+
+    check_call(clock_gettime(CLOCK_MONOTONIC, &t1), "clock_gettime");
+    check_call(getrusage(RUSAGE_SELF, &self1), "getrusage");
+    check_call(getrusage(RUSAGE_CHILDREN, &kids1), "getrusage");
+    long real = (t1.tv_sec - t0.tv_sec) * MS_PER_SEC + (t1.tv_nsec - t0.tv_nsec) / NS_PER_MS;
+    long user = elapsed_ms(self0.ru_utime, self1.ru_utime) + elapsed_ms(kids0.ru_utime, kids1.ru_utime);
+    long sys = elapsed_ms(self0.ru_stime, self1.ru_stime) + elapsed_ms(kids0.ru_stime, kids1.ru_stime);
+    put_stderr("\n");
+    print_time_line("real", real);
+    print_time_line("user", user);
+    print_time_line("sys", sys);
+    return status;
+}
+
+static void block_prompt_briefly(void) {
+    struct timespec now;
+    check_call(clock_gettime(CLOCK_MONOTONIC, &now), "clock_gettime");
+    add_ms(now, BG_BLOCK_MS, &bg_until);
+}
+
+static int run_background_command(Node* cmd, char* cmdline) {
+    bool jc = job_control_active();
+    if(fflush(NULL) == EOF) clearerr(stdout);
+    pid_t pid = fork();
+    if(pid < 0) {
+        sh_perror("fork");
+        return 1;
+    }
+    if(pid == 0) {
+        if(jc) check_call(setpgid(0, 0), "setpgid");
+        signals_child_defaults();
+        if(!jc) bg_stdin_devnull();
+        if(!expand_command(cmd)) _exit(1);
+        if(cmd->argv[0] == NULL) _exit(0);
+        if(cmd->redirs) do_redirs(cmd->redirs);
+        if(is_mybuilt(cmd)) {
+            int built_command = run_mybuilt(cmd);
+            if(fflush(NULL) == EOF) clearerr(stdout);
+            _exit(built_command);
+        }
+        execvp(cmd->argv[0], cmd->argv);
+        _exit(exec_fail_status(cmd->argv[0]));
+    }
+    if(jc) parent_setpgid(pid, pid);
+    jobs_add(pid, cmdline);
+    if(jc) announce_background(pid);
+    return 0;
+}
+
+static int run_background(Node* node, char* cmdline) {
+    pid_t pgid = -1;
+    Node* job = node->left;
+    if(job->type == NODE_PIPE) {
+        (void)run_pipeline(job, true, cmdline, &pgid);
+    } else if(job->type == NODE_MINISHELL) {
+        (void)run_minishell(job, true, cmdline, &pgid);
+    } else if(job->type == NODE_CMD) {
+        (void)run_background_command(job, cmdline);
+    } else {
+        Node wrapper;
+        memset(&wrapper, 0, sizeof(wrapper));
+        wrapper.type = NODE_MINISHELL;
+        wrapper.left = job;
+        (void)run_minishell(&wrapper, true, cmdline, &pgid);
+    }
+    block_prompt_briefly();
+    last_status = 0;
+    if(node->right) return run_node(node->right, cmdline);
+    return 0;
+}
+
+int run_node(Node* node, char* cmdline) {
+    if(!node) return 0;
+    int status = 0;
+    switch(node->type) {
+        case NODE_CMD: return last_status = run_command(node);
+        case NODE_PIPE: return last_status = run_pipeline(node, false, cmdline, NULL);
+        case NODE_AND:
+            status = run_node(node->left, cmdline);
+            if(status == 0) status = run_node(node->right, cmdline);
+            return status;
+        case NODE_OR:
+            status = run_node(node->left, cmdline);
+            if(status != 0) status = run_node(node->right, cmdline);
+            return status;
+        case NODE_SEQ:
+            (void)run_node(node->left, cmdline);
+            return run_node(node->right, cmdline);
+        case NODE_BG: return run_background(node, cmdline);
+        case NODE_MINISHELL: return last_status = run_minishell(node, false, cmdline, NULL);
+        case NODE_NOT:
+            status = run_node(node->left, cmdline);
+            return last_status = (status == 0) ? 1 : 0;
+        case NODE_GROUP: return last_status = run_group(node, cmdline);
+        case NODE_TIME: return last_status = run_timed(node, cmdline);
+    }
+    return 1;
 }
