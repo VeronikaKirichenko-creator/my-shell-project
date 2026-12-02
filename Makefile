@@ -69,7 +69,6 @@ format:
 check:
 	$(CLANG_FORMAT) --dry-run --Werror $(SRCS) $(HDRS)
 
-# флаги те же, что при сборке; -std=c2x понимают и версии clang до 18 (c23 - только с 18)
 tidy:
 	$(CLANG_TIDY) --quiet $(SRCS) -- $(CPPFLAGS) -std=c2x
 
